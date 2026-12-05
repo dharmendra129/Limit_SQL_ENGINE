@@ -12,7 +12,7 @@ load_dotenv(BASE_DIR / ".env", override=True)
 # Input files
 EXCEL_FILE = Path(
     # r"D:\ECLMS_LIMIT_data\02-11-2026ECLMS_APPLICANT_LIMIT_DETAILS_V3 _198 (1) 2.xlsx"
-    r"D:\ECLMS_LIMIT_data\01-12-2026ECLMS_APPLICANT_LIMIT_DETAILS_V2 1.xlsx"
+    r"D:\ECLMS_LIMIT_data\04-12-2026_ECLMS_APPLICANT_LIMIT_DETAILS_updated_dev.xlsx"
 )
 
 CSV_FILE = Path(
@@ -21,7 +21,7 @@ CSV_FILE = Path(
 
 # SQL output file and processing script
 SQL_FILE = BASE_DIR / "do_sql.sql"
-SCRIPT_FILE = BASE_DIR / "limit_setup_do_sql_utlised_v1.py"
+SCRIPT_FILE = BASE_DIR / "limit_setup_do_sql_v4_effective.py"
 
 # AES key
 # AES_KEY = os.getenv("AES_KEY")
