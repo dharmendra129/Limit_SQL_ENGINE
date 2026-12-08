@@ -7,11 +7,11 @@ from pathlib import Path
 import requests
 from openpyxl import load_workbook
 
-# EXCEL_PATH = r"D:\ECLMS_LIMIT_data\11 API Payload Parameter_dev_v1.xlsx"
+# EXCEL_PATH = r"D:\ECLMS_LIMIT_data\11 API Payload Parameter.xlsx"
 EXCEL_PATH = r"D:\ECLMS_LIMIT_data\11 API Payload Parameter_dev_v2.xlsx"
 # -> D:\ECLMS_LIMIT_data\11 API Payload Parameter_response.xlsx
 RESPONSE_EXCEL_PATH = str(Path(EXCEL_PATH).with_name(Path(EXCEL_PATH).stem + "_response.xlsx"))
-OUTPUT_PATH = "../payload.json"
+OUTPUT_PATH = "payload.json"
 
 STATUS_COL = 6      # column F
 

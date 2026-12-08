@@ -1407,7 +1407,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="Generate DO_SQL (PostgreSQL DO blocks) from the applicant limit workbook.")
     ap.add_argument("data_xlsx")
     ap.add_argument("master_key_csv")
-    ap.add_argument("out_sql", nargs="?", default="do_sql.sql")
+    ap.add_argument("out_sql", nargs="?", default="OUTPUT/do_sql.sql")
     ap.add_argument("--report", help="report path (default: <out>_report.txt)")
     ap.add_argument("--aes-key", default=os.environ.get("ECLMS_AES_KEY"),
                     help="AES key for PAN/GSTN/Aadhaar/guarantor contact (default: env ECLMS_AES_KEY; none = not encrypted)")
@@ -1448,6 +1448,9 @@ def main(argv=None):
     pg_name = (os.path.splitext(sql_name.replace("do_sql", "do_pgsql"))[0] if "do_sql" in sql_name
                else os.path.splitext(sql_name)[0] + "_pgsql") + ".pgsql"
     pg_path = a.pgsql_out or os.path.join(os.path.dirname(a.out_sql), pg_name)
+
+    for p in (a.out_sql, report, err_path, rel_path, pg_path):  # <-- add these 2 lines
+        os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
 
     # 1. checks: Control + a dry run of every proposal (UNMAPPED values, BAD DATES)
     TALLY.unmapped.clear(); TALLY.bad_dates.clear()
