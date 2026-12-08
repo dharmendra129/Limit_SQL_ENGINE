@@ -20,6 +20,7 @@ Inputs
 
 Outputs
   do_sql.sql            one DO block per proposal = one transaction (column A of DO_SQL)
+  do_pgsql.pgsql        the same DO blocks as do_sql.sql, written alongside it
   do_sql_errors.csv     Sheet Name, Appl Ref No, Column Name [Excel column], Row Id, Error Type, Error - one row per problem
                         cell. CONTROL rows use the Control sheet's status text; then UNMAPPED master-key
                         values, BAD DATEs, and rows whose Appl Ref No is not in General Details
@@ -62,6 +63,7 @@ import json
 import datetime as dt
 import os
 import re
+import shutil
 import sys
 import time
 from collections import Counter, defaultdict
@@ -305,12 +307,6 @@ def AMT(v) -> str:
             ERRORS.add(ctx.row, ctx.field, f"BAD AMOUNT: '{s}' is not a number", "BAD AMOUNT")
         return f"NULL /* BAD AMOUNT: {comment_safe(s)} */"
     return to_text(x)
-
-
-# Every amount that is not a sanctioned amount (released, utilised, blocked, frozen, gross/net/effective
-# available, DP ...) is not calculated here. It is inserted as this plain value and recalculated by
-# applyAction(LIMIT_RELEASE). Change to "NULL" here if the column must start as NULL instead of 0.00.
-UNTOUCHED = "0.00"
 
 
 def release_amt(t) -> str:
@@ -615,11 +611,16 @@ FIELDS = {
     "CL": dict(ref=REF, requested=["requested amount"], sanctioned_date=["sanctioned date"],
                sanction_avail_last=["sanction available last date", "sanction avail last date"],
                gross=["gross sanct amt"], fung=["fung sanct amt"], nonfung=["non fung sanct amt"],
+               avail_fung=["fung_avail_amt"], avail_nonfung=["nonfung_avail_amt"],
+               eff_avail_fung=["fung_effective_avail_amt"], eff_avail_nonfung=["non_fung_effective_avail_amt"],
+               eff_rel_fung=["effective_fung_release"], eff_rel_nonfung=["effective_non_fung_release"],
                remarks=["remarks"]),
     "PL": dict(ref=REF, sr=["limit sr no"], name=["limit name", "product"], parent=["parent limit", "parent name"],
                ref_bank=["limit ref no - bank", "limit ref no"], is_rev=["is revolving"], is_fung=["is fungible"],
                sanctioned_date=["sanctioned date"], gross=["gross sanct amt"], fung=["fung sanct amt"],
-               nonfung=["non fung sanct amt"]),
+               nonfung=["non fung sanct amt"],
+               eff_rel_fung=["effective_fung_release"], eff_rel_nonfung=["effective_non_fung_release"],
+               eff_avail_fung=["effective_fungible_available_amt"], eff_avail_nonfung=["effective_non_fungible_avl_amt"]),
     "TL": dict(ref=REF, is_rev=["is revolving"], is_fung=["is fungible"], sanctioned_date=["sanctioned date"],
                gross=["gross sanct amt"], fung=["fung sanct amt"], nonfung=["non fung sanct amt"],
                source_system=["source system"], branch_code=["branch code"], cif=["cif"],
@@ -646,6 +647,8 @@ FIELDS = {
                inst_guar_type=["inst guarantee type"], takeover=["takeover"], takeover_bank=["takeover bank"],
                takeover_date=["takeover date"], takeover_amount=["takeover amount"],
                cap_mkt=["capital mkt exposure"], real_estate=["real estate exposure"], cre=["cre"],
+               eff_rel_fung=["effective_fung_release"], eff_rel_nonfung=["effective_non_fung_release"],
+               eff_avail_fung=["effective_fungible_available_amt"], eff_avail_nonfung=["effective_non_fungible_avl_amt"],
                util_fung=["fung utilised amt", "fung utilized amt"],
                util_nonfung=["non-fung utilised amt", "non fung utilised amt", "non-fung utilized amt", "non fung utilized amt"],
                remarks=["remarks"], name=["limit name", "product"], parent=["parent name", "parent limit"],
@@ -662,7 +665,37 @@ FIELDS = {
                relation=["relation with primary borrower"], corp=["corp guarantee"], remarks=["remarks"],
                contact_enc=["guarantor contact no (encrypted)"]),
 }
-OPTIONAL_SILENT = {"pan_enc", "gstn_enc", "aadhaar_enc", "contact_enc", "util_fung", "util_nonfung"}
+
+
+def _nf(*names):
+    """Header spellings: 'non-fung ...' and 'non fung ...' (hnorm keeps the hyphen)."""
+    out = []
+    for n in names:
+        for v in (n, n.replace("non-fung", "non fung")):
+            if v not in out:
+                out.append(v)
+    return out
+
+
+# Amount columns that carry the same header on the Customer Limit, Parent Limit and Txn Limit sheets.
+SHEET_AMOUNTS = dict(
+    rel_fung=["fung released amt"], rel_nonfung=_nf("non-fung released amt"),
+    util_fung=["fung utilised amt", "fung utilized amt"], util_nonfung=_nf("non-fung utilised amt", "non-fung utilized amt"),
+    gavail_fung=["gross fung avail amt"], gavail_nonfung=_nf("gross non-fung avail amt"),
+    gavail_total=["total gross avail amt"],
+    blk_fung=["fung blocked amt"], blk_nonfung=_nf("non-fung blocked amt"),
+    frz_fung=["fung frozen amt"], frz_nonfung=_nf("non-fung frozen amt"),
+    net_fung=["net fung avail amt"], net_nonfung=_nf("net non-fung avail amt"),
+)
+for _k in ("CL", "PL", "TL"):
+    FIELDS[_k].update(SHEET_AMOUNTS)
+FIELDS["CL"]["net_total"] = ["total net avail amt"]                 # entity: totalNetAvailableAmt
+FIELDS["CL"]["exposure"] = ["cust exposure"]                        # entity: custExposureOutstanding (EXP_OUTSTANDING)
+FIELDS["PL"]["net_total"] = FIELDS["TL"]["net_total"] = ["net avail amt", "total net avail amt"]
+
+OPTIONAL_SILENT = {"pan_enc", "gstn_enc", "aadhaar_enc", "contact_enc", "util_fung", "util_nonfung",
+                   "avail_fung", "avail_nonfung", "eff_avail_fung", "eff_avail_nonfung", "eff_rel_fung", "eff_rel_nonfung"}
+OPTIONAL_SILENT |= set(SHEET_AMOUNTS) | {"net_total", "exposure"}
 
 
 class Row(dict):
@@ -1089,13 +1122,18 @@ class Generator:
         # ---- customer limit (exactly one row)
         cl = cls_[0]
         f2 = lambda x: text_fmt(x, 2)
-        U = UNTOUCHED
         L.append(ins("lim_sub_cust_facility_details", [
-            "v_cust_fac_id", "v_proposal_id", prim_name, "NULL", Q(cl["A"]), "NULL", "NULL", "NULL", U, U,
-            U, "0.00", "0.00", "NULL", DT(cl.c("sanction_avail_last")), U, U, "0.00", "0.00", "0.00", "0.00",
-            U, U, AMT(cl.c("nonfung")), AMT(cl.c("fung")), AMT(cl.c("gross")), AMT(cl.c("requested")), Q(cl["remarks"]),
-            FROM, TO, "0", AWF, "0", "1", "1", NOW, NOW, DT(cl.c("sanctioned_date")), "0", "0", U, U, U,
-            U, U, "0.00", "0.00", U, U]))
+            "v_cust_fac_id", "v_proposal_id", prim_name, "NULL", Q(cl["A"]), "NULL", AMT(cl.c("exposure")), "NULL",
+            AMT(cl.c("net_total")), AMT(cl.c("net_nonfung")), AMT(cl.c("net_fung")),
+            AMT(cl.c("frz_nonfung")), AMT(cl.c("blk_nonfung")), "NULL", DT(cl.c("sanction_avail_last")),
+            AMT(cl.c("avail_nonfung")), AMT(cl.c("avail_fung")),
+            AMT(cl.c("frz_fung")), AMT(cl.c("blk_fung")), AMT(cl.c("util_nonfung")), AMT(cl.c("util_fung")),
+            AMT(cl.c("rel_nonfung")), AMT(cl.c("rel_fung")),
+            AMT(cl.c("nonfung")), AMT(cl.c("fung")), AMT(cl.c("gross")), AMT(cl.c("requested")), Q(cl["remarks"]),
+            FROM, TO, "0", AWF, "0", "1", "1", NOW, NOW, DT(cl.c("sanctioned_date")), "0", "0",
+            AMT(cl.c("eff_rel_fung")), AMT(cl.c("eff_rel_nonfung")),
+            AMT(cl.c("gavail_fung")), AMT(cl.c("gavail_nonfung")), AMT(cl.c("gavail_total")),
+            "0.00", "0.00", AMT(cl.c("eff_avail_fung")), AMT(cl.c("eff_avail_nonfung"))]))
         L.append(fmap("lim_cust_facility_details", "v_cust_fac_id" if len(cls_) > 1 else "0", "v_cust_fac_id"))
 
         # ---- parent limits
@@ -1107,10 +1145,14 @@ class Generator:
                 f"NULL /* UNMAPPED limitName: {comment_safe(p['H'])} */" if p["I"] == "" else f"'{p['I']}'",
                 f"'{p['J']}'", to_text(p["Ksr"]), Q(p["ref_bank"]), mk.n("isRevolving", p.c("is_rev")), "0",
                 mk.n("isFungible", p.c("is_fung")), AMT(p.c("gross")), DT_or(p.c("sanctioned_date"), cl.c("sanctioned_date")),
-                AMT(p.c("fung")), AMT(p.c("nonfung")), U, U, "0.00", "0.00", U, U, U,
-                "0.00", "0.00", "0.00", "0.00", U, U, U, "0", "0", U, U,
+                AMT(p.c("fung")), AMT(p.c("nonfung")), AMT(p.c("rel_fung")), AMT(p.c("rel_nonfung")),
+                AMT(p.c("util_fung")), AMT(p.c("util_nonfung")),
+                AMT(p.c("gavail_fung")), AMT(p.c("gavail_nonfung")), AMT(p.c("gavail_total")),
+                AMT(p.c("blk_fung")), AMT(p.c("blk_nonfung")), AMT(p.c("frz_fung")), AMT(p.c("frz_nonfung")),
+                AMT(p.c("net_fung")), AMT(p.c("net_nonfung")), AMT(p.c("net_total")), "0", "0",
+                AMT(p.c("eff_rel_fung")), AMT(p.c("eff_rel_nonfung")),
                 "NULL", "NULL", "NULL", "NULL", FROM, TO, "0", AWF, "0", "1", "1", NOW, NOW, "0", "0", "0", "0",
-                U, U, "0.00", "0.00", "0", "0"]))
+                AMT(p.c("eff_avail_fung")), AMT(p.c("eff_avail_nonfung")), "0.00", "0.00", "0", "0"]))
             if p["I"] == "":
                 TALLY.unmapped[("limitName", p["H"])] += 1
                 ERRORS.add(p, "name", f"UNMAPPED limitName: '{p['H']}' not in master key file", "UNMAPPED")
@@ -1126,11 +1168,14 @@ class Generator:
                 f"NULL /* UNMAPPED limitName: {comment_safe(t['J'])} */" if t["Kc"] == "" else f"'{t['Kc']}'",
                 f"'{t['L']}'", to_text(t["N"]), Q(t["ref_bank"]), mk.n("isRevolving", t.c("is_rev")), "1",
                 mk.n("isFungible", t.c("is_fung")), AMT(t.c("gross")), DT_or(t.c("sanctioned_date"), cl.c("sanctioned_date")),
-                AMT(t.c("fung")), AMT(t.c("nonfung")), U, U,
-                AMT(t.c("util_fung")), AMT(t.c("util_nonfung")), U, U, U,
-                "0.00", "0.00", "0.00", "0.00", U, U, U, "0", "0", U, U,
-                "NULL", "NULL", "NULL", "NULL", FROM, TO, "0", AWF, "0", "1", "1", NOW, NOW, "0", "0", "0", "0",
-                U, U, "NULL", "NULL", "0", "0"]))
+                AMT(t.c("fung")), AMT(t.c("nonfung")), AMT(t.c("rel_fung")), AMT(t.c("rel_nonfung")),
+                AMT(t.c("util_fung")), AMT(t.c("util_nonfung")),
+                AMT(t.c("gavail_fung")), AMT(t.c("gavail_nonfung")), AMT(t.c("gavail_total")),
+                AMT(t.c("blk_fung")), AMT(t.c("blk_nonfung")), AMT(t.c("frz_fung")), AMT(t.c("frz_nonfung")),
+                AMT(t.c("net_fung")), AMT(t.c("net_nonfung")), AMT(t.c("net_total")), "0", "0",
+                AMT(t.c("eff_rel_fung")), AMT(t.c("eff_rel_nonfung")),
+                "NULL", "NULL", "NULL", "NULL", FROM, TO, "0", AWF, "0", "1", "1", NOW, NOW, "0", "0", "0", AMT(t.c("drawing_power")),
+                AMT(t.c("eff_avail_fung")), AMT(t.c("eff_avail_nonfung")), "NULL", "NULL", "0", "0"]))
             if t["Kc"] == "":
                 TALLY.unmapped[("limitName", t["J"])] += 1
                 ERRORS.add(t, "name", f"UNMAPPED limitName: '{t['J']}' not in master key file", "UNMAPPED")
@@ -1363,6 +1408,7 @@ def main(argv=None):
     ap.add_argument("--hold", action="append", default=[], metavar="APPL_REF_NO", help="hold a proposal back (repeatable)")
     ap.add_argument("--errors", help="error report path (default: <out>_errors.csv)")
     ap.add_argument("--release-json", help="release JSON path (default: <out>_release.json)")
+    ap.add_argument("--pgsql-out", help="do_pgsql path (default: do_pgsql.pgsql next to the do_sql file)")
     yn = ap.add_mutually_exclusive_group()
     yn.add_argument("--yes", dest="answer", action="store_const", const="yes",
                     help="if errors are found, create do_sql without the proposals that have errors (no prompt)")
@@ -1392,6 +1438,10 @@ def main(argv=None):
     report = a.report or base + "_report.txt"
     err_path = a.errors or base + "_errors.csv"
     rel_path = a.release_json or base + "_release.json"
+    sql_name = os.path.basename(a.out_sql)
+    pg_name = (os.path.splitext(sql_name.replace("do_sql", "do_pgsql"))[0] if "do_sql" in sql_name
+               else os.path.splitext(sql_name)[0] + "_pgsql") + ".pgsql"
+    pg_path = a.pgsql_out or os.path.join(os.path.dirname(a.out_sql), pg_name)
 
     # 1. checks: Control + a dry run of every proposal (UNMAPPED values, BAD DATES)
     TALLY.unmapped.clear(); TALLY.bad_dates.clear()
@@ -1426,6 +1476,7 @@ def main(argv=None):
     if create:
         ERRORS.enabled = False
         n_blocks, n_ins, n_rel, n_keys = gen.write(a.out_sql, ctl, skip, rel_path)
+        shutil.copyfile(a.out_sql, pg_path)           # do_pgsql: same DO blocks, written whenever do_sql is
     TALLY.unmapped.clear(); TALLY.unmapped.update(gen.tally_unmapped)
     TALLY.bad_dates.clear(); TALLY.bad_dates.update(bad_dates)
     write_report(report, gen, ctl, n_blocks, n_ins, notes, os.path.basename(a.data_xlsx), skip, create, err_path,
@@ -1437,6 +1488,7 @@ def main(argv=None):
         print(f"{a.out_sql}: {n_blocks} DO blocks, {n_ins} INSERTs; {len(ctl) - n_blocks} proposal(s) left out "
               f"(errors: {err_path}, report: {report}); {time.perf_counter() - t0:.1f}s")
         print(f"{rel_path}: {n_rel} released transaction facilities in {n_keys} proposal(s)")
+        print(f"{pg_path}: same {n_blocks} DO blocks as {a.out_sql}")
     else:
         print(f"{a.out_sql} NOT created. Fix the rows in {err_path} and run again.")
         if os.path.exists(a.out_sql):
