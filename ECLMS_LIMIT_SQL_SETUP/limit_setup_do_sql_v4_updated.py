@@ -20,6 +20,7 @@ Inputs
 
 Outputs
   do_sql.sql            one DO block per proposal = one transaction (column A of DO_SQL)
+  do_pgsql.pgsql        the same DO blocks as do_sql.sql, written alongside it
   do_sql_errors.csv     Sheet Name, Appl Ref No, Column Name [Excel column], Row Id, Error Type, Error - one row per problem
                         cell. CONTROL rows use the Control sheet's status text; then UNMAPPED master-key
                         values, BAD DATEs, and rows whose Appl Ref No is not in General Details
@@ -62,6 +63,7 @@ import json
 import datetime as dt
 import os
 import re
+import shutil
 import sys
 import time
 from collections import Counter, defaultdict
@@ -1044,6 +1046,11 @@ class Generator:
             L.append(f"    IF EXISTS (SELECT 1 FROM lim_application_details WHERE appln_ref_no = '{Aq}' AND "
                      f"is_current = 1) THEN RAISE NOTICE '{Aq}: SKIPPED - same Appl Ref No already exists with a "
                      f"different proposal type'; RETURN; END IF;")
+            u = esc(T(prim["ucic"]) if prim else "")
+            if u:                                           # same UCIC already has a current application -> skip
+                L.append(f"    IF EXISTS (SELECT 1 FROM lim_application_details WHERE appln_ucic = '{u}' AND "
+                         f"is_current = 1) THEN RAISE NOTICE '{Aq}: SKIPPED - an application with the same UCIC "
+                         f"{u.replace('%', '%%')} already exists'; RETURN; END IF;")
 
         # ---- DECLARE
         L += ["  DECLARE",
@@ -1118,7 +1125,7 @@ class Generator:
             L.append(fmap("lim_customer_details", v if len(custs) > 1 else "0", v))
 
         # ---- customer limit (exactly one row)
-        cl = cls_[0]
+        cl = cls_[0] if cls_ else Row({"A": A, "_row": 0, "_s": "CL"})   # no Customer Limit row: only in the dry run of a blocked proposal
         f2 = lambda x: text_fmt(x, 2)
         L.append(ins("lim_sub_cust_facility_details", [
             "v_cust_fac_id", "v_proposal_id", prim_name, "NULL", Q(cl["A"]), "NULL", AMT(cl.c("exposure")), "NULL",
@@ -1261,10 +1268,16 @@ class Generator:
 
     # ------------------------------------------------------------ run
     def validate(self, ctl):
-        """Dry run of every proposal that passed Control: collects UNMAPPED / BAD DATE cells, writes nothing."""
+        """Dry run of EVERY proposal, also those blocked by Control: collects UNMAPPED / BAD DATE / BAD AMOUNT cells,
+        writes nothing - so the first run already reports all problems (Control + data) in one error file."""
         for g, n, st in ctl:
             if st == "OK":
                 self.block(g, n)
+            else:
+                try:
+                    self.block(g, n)
+                except (ValueError, IndexError, KeyError, TypeError, AttributeError):
+                    pass                      # already blocked by Control; keep whatever errors were collected
 
     def write(self, out_path: str, ctl, skip: set[str], release_json: str):
         """Writes the DO blocks of every proposal that passed Control and is not in `skip`, and the release
@@ -1399,13 +1412,14 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="Generate DO_SQL (PostgreSQL DO blocks) from the applicant limit workbook.")
     ap.add_argument("data_xlsx")
     ap.add_argument("master_key_csv")
-    ap.add_argument("out_sql", nargs="?", default="do_sql.sql")
+    ap.add_argument("out_sql", nargs="?", default="OUTPUT/do_sql.sql")
     ap.add_argument("--report", help="report path (default: <out>_report.txt)")
     ap.add_argument("--aes-key", default=os.environ.get("ECLMS_AES_KEY"),
                     help="AES key for PAN/GSTN/Aadhaar/guarantor contact (default: env ECLMS_AES_KEY; none = not encrypted)")
     ap.add_argument("--hold", action="append", default=[], metavar="APPL_REF_NO", help="hold a proposal back (repeatable)")
     ap.add_argument("--errors", help="error report path (default: <out>_errors.csv)")
     ap.add_argument("--release-json", help="release JSON path (default: <out>_release.json)")
+    ap.add_argument("--pgsql-out", help="do_pgsql path (default: do_pgsql.pgsql next to the do_sql file)")
     yn = ap.add_mutually_exclusive_group()
     yn.add_argument("--yes", dest="answer", action="store_const", const="yes",
                     help="if errors are found, create do_sql without the proposals that have errors (no prompt)")
@@ -1435,6 +1449,12 @@ def main(argv=None):
     report = a.report or base + "_report.txt"
     err_path = a.errors or base + "_errors.csv"
     rel_path = a.release_json or base + "_release.json"
+    sql_name = os.path.basename(a.out_sql)
+    pg_name = (os.path.splitext(sql_name.replace("do_sql", "do_pgsql"))[0] if "do_sql" in sql_name
+               else os.path.splitext(sql_name)[0] + "_pgsql") + ".pgsql"
+    pg_path = a.pgsql_out or os.path.join(os.path.dirname(a.out_sql), pg_name)
+    for p in (a.out_sql, report, err_path, rel_path, pg_path):          # create the OUTPUT folder
+        os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
 
     # 1. checks: Control + a dry run of every proposal (UNMAPPED values, BAD DATES)
     TALLY.unmapped.clear(); TALLY.bad_dates.clear()
@@ -1469,6 +1489,7 @@ def main(argv=None):
     if create:
         ERRORS.enabled = False
         n_blocks, n_ins, n_rel, n_keys = gen.write(a.out_sql, ctl, skip, rel_path)
+        shutil.copyfile(a.out_sql, pg_path)           # do_pgsql: same DO blocks, written whenever do_sql is
     TALLY.unmapped.clear(); TALLY.unmapped.update(gen.tally_unmapped)
     TALLY.bad_dates.clear(); TALLY.bad_dates.update(bad_dates)
     write_report(report, gen, ctl, n_blocks, n_ins, notes, os.path.basename(a.data_xlsx), skip, create, err_path,
@@ -1480,6 +1501,7 @@ def main(argv=None):
         print(f"{a.out_sql}: {n_blocks} DO blocks, {n_ins} INSERTs; {len(ctl) - n_blocks} proposal(s) left out "
               f"(errors: {err_path}, report: {report}); {time.perf_counter() - t0:.1f}s")
         print(f"{rel_path}: {n_rel} released transaction facilities in {n_keys} proposal(s)")
+        print(f"{pg_path}: same {n_blocks} DO blocks as {a.out_sql}")
     else:
         print(f"{a.out_sql} NOT created. Fix the rows in {err_path} and run again.")
         if os.path.exists(a.out_sql):

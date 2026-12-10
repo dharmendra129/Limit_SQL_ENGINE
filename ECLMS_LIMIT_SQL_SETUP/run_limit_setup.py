@@ -24,7 +24,7 @@ OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 # SQL output file and processing script
 SQL_FILE = OUTPUT_DIR / "do_sql.sql"
-SCRIPT_FILE = BASE_DIR / "limit_setup_do_v2.py"
+SCRIPT_FILE = BASE_DIR / "limit_setup_do_sql_v4_updated.py"
 
 # AES key
 # AES_KEY = os.getenv("AES_KEY")

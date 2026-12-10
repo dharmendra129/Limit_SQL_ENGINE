@@ -1,18 +1,18 @@
+import os
 import argparse
 import json
 import time
 from datetime import datetime
 from pathlib import Path
-
 import requests
 from openpyxl import load_workbook
 
 # EXCEL_PATH = r"D:\ECLMS_LIMIT_data\11 API Payload Parameter.xlsx"
-EXCEL_PATH = r"D:\ECLMS_LIMIT_data\11 API Payload Parameter_dev_v2.xlsx"
+EXCEL_PATH = r"D:\ECLMS_LIMIT_data\11_api_workbook\11 API Payload Parameter final sheet.xlsx"
 # -> D:\ECLMS_LIMIT_data\11 API Payload Parameter_response.xlsx
 RESPONSE_EXCEL_PATH = str(Path(EXCEL_PATH).with_name(Path(EXCEL_PATH).stem + "_response.xlsx"))
-OUTPUT_PATH = "payload.json"
-
+OUTPUT_PATH = r"OUTPUT\payload.json"
+os.makedirs(os.path.dirname(OUTPUT_PATH), exist_ok=True)
 STATUS_COL = 6      # column F
 
 RESPONSE_COL = 7    # column G
@@ -28,19 +28,19 @@ ENVIRONMENTS = {
         },
     },
     "uat": {
-        "create_request_url": "PASTE_UAT_CREATE_REQUEST_URL",
-        "update_limit_url": "PASTE_UAT_UPDATE_LIMIT_URL",
+        "create_request_url": "https://eclmsuatapi.unitybank.co.in/api/v1/limit-api/create-request",
+        "update_limit_url": "https://eclmsuatapi.unitybank.co.in/api/v1/limit-api/update-limit/fetch-update-limit",
         "api_body": {
-            "clientId": "PASTE_UAT_CLIENT_ID",
-            "publicKeyPath": "PASTE_UAT_PUBLIC_KEY_PATH",
+            "clientId": "al20IfKo-20260529065628171",
+            "publicKeyPath": "/data/www/enc_keys/limit-api-client-keys/al20IfKo-20260529065628171/client_cert.cer",
         },
     },
     "prod": {
-        "create_request_url": "PASTE_PROD_CREATE_REQUEST_URL",
-        "update_limit_url": "PASTE_PROD_UPDATE_LIMIT_URL",
+        "create_request_url": "https://eclmsapi.unitybank.co.in/api/v1/limit-api/create-request",
+        "update_limit_url": "https://eclmsapi.unitybank.co.in/api/v1/limit-api/update-limit/fetch-update-limit",
         "api_body": {
-            "clientId": "PASTE_PROD_CLIENT_ID",
-            "publicKeyPath": "PASTE_PROD_PUBLIC_KEY_PATH",
+            "clientId": "lwHFeEi0-20260728144006783",
+            "publicKeyPath": "/data/www/enc_keys/limit-api-client-keys/lwHFeEi0-20260728144006783/client_cert.cer",
         },
     },
 }
@@ -218,7 +218,9 @@ def main(env="dev"):
         print(json.dumps(payload, indent=4))
 
         result = call_update_limit(payload, api_data, config)
+        print("resulttttttt",result)
         limits = [limit for item in result.get("response", []) for limit in item.get("limits", [])]
+        print("limitttt",limits)
 
         if limits:
             results = map_response_to_rows(identifiers, row_numbers, limits)
@@ -235,6 +237,9 @@ def main(env="dev"):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("env", nargs="?", default="dev", choices=["dev", "uat", "prod"],
-                        help="environment to run against (default: dev)")
+    parser.add_argument(
+        "env",
+        choices=["dev", "uat", "prod"],
+        help="Environment is required: dev, uat, or prod"
+    )
     main(parser.parse_args().env)
