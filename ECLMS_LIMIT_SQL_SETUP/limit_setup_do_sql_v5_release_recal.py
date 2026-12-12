@@ -78,10 +78,10 @@ except ImportError:  # pragma: no cover
 # ============================================================================ configuration
 @dataclass
 class Config:                       # = Config sheet B2:B14
-    maker_id: str = "118"
-    maker_name: str = "ADMIN2"
-    checker_id: str = "1513"
-    checker_name: str = "ADMIN3"
+    maker_id: str = "120"
+    maker_name: str = "SYSTEM"
+    checker_id: str = "120"
+    checker_name: str = "SYSTEM"
     live_from: str = "TODAY"        # TODAY or 'YYYY-MM-DD HH:MM:SS'
     live_to: str = "2099-10-05 00:00:00"
     release_mode: str = "FULL"      # FULL | NONE
@@ -100,8 +100,7 @@ class Config:                       # = Config sheet B2:B14
     def to(self): return f"TIMESTAMP '{self.live_to}'"
     def awf(self):
         cd = "' || to_char(now(), 'Mon FMDD, YYYY, FMHH12:MI:SS AM') || '"
-        return (f"'[{{\"userId\":{self.maker_id},\"userName\":\"{self.maker_name}\",\"awfLevel\":0,\"cdate\":\"{cd}\"}},"
-                f"{{\"userId\":{self.checker_id},\"userName\":\"{self.checker_name}\",\"awfLevel\":1,\"cdate\":\"{cd}\"}}]'")
+        return (f"'[{{\"userId\":{self.maker_id},\"userName\":\"{self.maker_name}\",\"awfLevel\":1,\"cdate\":\"{cd}\"}}]'")
     def rel(self): return 1 if self.release_mode.strip().upper() == "FULL" else 0
     @staticmethod
     def cfg_q(v): return "NULL" if v == "" else f"'{v}'"
@@ -743,7 +742,8 @@ def read_workbook(path: str, notes: list[str]) -> dict[str, list[Row]]:
             if vals is None:
                 continue
             r = Row({f: (vals[i] if i < len(vals) else None) for f, i in fmap.items()})
-            r = Row({f: (None if (isinstance(v, str) and v == "") else v) for f, v in r.items()})
+            r = Row({f: (None if (isinstance(v, str) and (v == "" or T(v).upper() in ("NULL", "#N/A"))) else v)   # text NULL / #N/A = empty cell
+                     for f, v in r.items()})
             if T(r["ref"]) == "":
                 continue
             r["_row"] = rn
@@ -813,6 +813,12 @@ def K(ref) -> str:
     return T(ref).upper()
 
 
+def parent_text(v) -> str:
+    """Parent Name / Parent Limit cell; 'Customer Limit' counts as 'Customer'."""
+    s = T(v)
+    return "Customer" if s.upper() == "CUSTOMER LIMIT" else s
+
+
 def first_int_sr(v):
     """IF(AND(VALUE(x)>0, VALUE(x)=INT(VALUE(x))), VALUE(x), <fallback>)."""
     x = value(v)
@@ -848,6 +854,10 @@ class Generator:
         for key, rows in self.by["CD"].items():
             self.prim[key] = next((r for r in rows if T(r["catg"]).lower() == "primary"), rows[0])
         self.first_cl = {key: rows[0] for key, rows in self.by["CL"].items()}
+        for r in d["RM"]:                                       # RM Emp No typed as text with a leading ': '000230 -> 000230
+            e = T(r["emp"]) if isinstance(r["emp"], str) else ""
+            if e.startswith("'"):
+                r["emp"] = e[1:]
         self.first_rm = {key: rows[0] for key, rows in self.by["RM"].items()}
 
         # Parent Limit: h_name, h_code, h_lid, h_sr
@@ -861,7 +871,7 @@ class Generator:
                 r["Ksr"] = first_int_sr(r["sr"]) or r["k"]
                 r["L"] = value(r["fung"]) or 0
                 r["M"] = value(r["nonfung"]) or 0
-                r["DA"] = T(r["parent"])
+                r["DA"] = parent_text(r["parent"])
         self.pl_keys = {}
         for key, rows in self.by["PL"].items():
             cz, cw, cx = {}, {}, Counter()
@@ -884,7 +894,7 @@ class Generator:
                 r["Kc"] = (mk.raw("limitName", r["J"]) or "") if r["J"] else ""
                 name_seen[r["J"].upper()] += 1
                 r["L"] = f"{pl_name_count[r['J'].upper()] + name_seen[r['J'].upper()]:02d}"
-                r["GC"] = T(r["parent"])
+                r["GC"] = parent_text(r["parent"])
                 r["M"] = self.resolve_parent(key, r["GC"])
                 r["N"] = first_int_sr(T(r["sr"])) or (max_psr + r["k"])
                 r["O"] = value(r["fung"]) or 0
@@ -1046,6 +1056,11 @@ class Generator:
             L.append(f"    IF EXISTS (SELECT 1 FROM lim_application_details WHERE appln_ref_no = '{Aq}' AND "
                      f"is_current = 1) THEN RAISE NOTICE '{Aq}: SKIPPED - same Appl Ref No already exists with a "
                      f"different proposal type'; RETURN; END IF;")
+            u = esc(T(prim["ucic"]) if prim else "")
+            if u:                                           # same UCIC already has a current application -> skip
+                L.append(f"    IF EXISTS (SELECT 1 FROM lim_application_details WHERE appln_ucic = '{u}' AND "
+                         f"is_current = 1) THEN RAISE NOTICE '{Aq}: SKIPPED - an application with the same UCIC "
+                         f"{u.replace('%', '%%')} already exists'; RETURN; END IF;")
 
         # ---- DECLARE
         L += ["  DECLARE",
@@ -1405,8 +1420,8 @@ def ask_choice(question: str, preset: str | None) -> str:
 # ============================================================================ CLI
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Generate DO_SQL (PostgreSQL DO blocks) from the applicant limit workbook.")
-    ap.add_argument("data_xlsx")
-    ap.add_argument("master_key_csv")
+    ap.add_argument("data_xlsx", nargs="?", help="path of the applicant workbook (compulsory)")
+    ap.add_argument("master_key_csv", nargs="?", help="path of the master key file (compulsory)")
     ap.add_argument("out_sql", nargs="?", default="OUTPUT/do_sql.sql")
     ap.add_argument("--report", help="report path (default: <out>_report.txt)")
     ap.add_argument("--aes-key", default=os.environ.get("ECLMS_AES_KEY"),
@@ -1426,6 +1441,9 @@ def main(argv=None):
     for f, d in Config.__dataclass_fields__.items():
         ap.add_argument("--" + f.replace("_", "-"), default=d.default, help=f"Config {f.upper()} (default {d.default})")
     a = ap.parse_args(argv)
+    if a.data_xlsx is None or a.master_key_csv is None:
+        ap.error("all arguments are compulsory - you have to pass both paths: the applicant workbook and the "
+                 f"master key file, e.g.  python {os.path.basename(sys.argv[0])} applicant.xlsx master_key.csv")
     cfg = Config(**{f: getattr(a, f) for f in Config.__dataclass_fields__})
     if cfg.release_mode.strip().upper() not in ("FULL", "NONE"):
         ap.error("--release-mode must be FULL or NONE")
@@ -1448,8 +1466,7 @@ def main(argv=None):
     pg_name = (os.path.splitext(sql_name.replace("do_sql", "do_pgsql"))[0] if "do_sql" in sql_name
                else os.path.splitext(sql_name)[0] + "_pgsql") + ".pgsql"
     pg_path = a.pgsql_out or os.path.join(os.path.dirname(a.out_sql), pg_name)
-
-    for p in (a.out_sql, report, err_path, rel_path, pg_path):  # <-- add these 2 lines
+    for p in (a.out_sql, report, err_path, rel_path, pg_path):          # create the OUTPUT folder
         os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
 
     # 1. checks: Control + a dry run of every proposal (UNMAPPED values, BAD DATES)
